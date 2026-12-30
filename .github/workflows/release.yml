@@ -235,8 +235,8 @@ jobs:
             if [ "$name" = "$tag" ]; then gh api -X DELETE "repos/$RELEASES_REPO/releases/$id" </dev/null; fi
           done <<<"$releases"
           gh api -X DELETE "repos/$RELEASES_REPO/git/refs/tags/$tag" >/dev/null 2>&1 || true
-          gh release create "$tag" out/* --repo "$RELEASES_REPO" --draft --title "Spiegel $VERSION" \
-            --notes "Windows: the .exe. Mac with an Apple chip (macOS 14 or newer): the .dmg. Source code (AGPL-3.0): spiegel-$VERSION-source.zip."
+          gh release create "$tag" out/* --repo "$RELEASES_REPO" --draft --title "Spiegel $VERSION (PoC)" \
+            --notes "Proof of concept: expect rough edges. Windows: the .exe. Mac with an Apple chip (macOS 14 or newer): the .dmg. Source code (AGPL-3.0): spiegel-$VERSION-source.zip."
           gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest
       # Keep only 2 releases: the one just published and the highest other version.
       - name: prune old releases
