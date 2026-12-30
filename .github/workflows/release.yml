@@ -1,0 +1,246 @@
+name: release
+
+# Builds Spiegel for Windows and macOS from the private source repo and publishes it here, where installed apps update from.
+#
+# Started by the source repo: a push to its `release` branch writes build.json here (the source commit and the build number).
+# The builds run in this public repo because its runners cost nothing. The source is read through a read-only deploy key.
+# Installs see nothing until every file is up (a draft).
+# Run by hand (Actions > release > Run workflow) it only builds and checks: nothing is published. The installers it leaves
+# as artifacts can be downloaded by anyone signed in to GitHub.
+
+on:
+  push:
+    branches: [main]
+    paths: [build.json]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source commit or branch to build (nothing is published)
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: mtrung12/Spiegel
+  RELEASES_REPO: ${{ github.repository }}
+  UV_FROZEN: "1"          # uv.lock is the truth: never re-resolve in CI
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sha: ${{ steps.ver.outputs.sha }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: feed, persist-credentials: false }
+      - name: which commit
+        id: ref
+        env:
+          INPUT: ${{ inputs.ref }}
+        run: |
+          ref="${INPUT:-$(jq -r .ref feed/build.json)}"
+          if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "::error::bad ref"; exit 1; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ steps.ref.outputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      # <major>.<minor> from desktop/package.json, patch = the run number of the source repo's release workflow: always newer
+      # than the last build. A build by hand is .0: it is never published.
+      - name: version
+        id: ver
+        run: |
+          patch=0
+          if [ "$GITHUB_EVENT_NAME" = push ]; then patch=$(jq -r .run feed/build.json); fi
+          version="$(node -p "require('./src/desktop/package.json').version.split('.').slice(0,2).join('.')").$patch"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::bad version '$version'"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Building $version" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/frontend/package-lock.json
+      - run: npm --prefix src/frontend ci --no-audit --no-fund
+      - run: npm --prefix src/frontend test
+      - run: python3 frontend/src/test/test_locales.py
+        working-directory: src
+      - run: npm --prefix src/frontend run build
+      # These use only node built-ins: no `npm ci` in desktop/ (and no Electron download) needed.
+      - run: node --test desktop/test/*.test.js
+        working-directory: src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: src/frontend/dist
+          retention-days: 1
+
+  python:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: &source
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: python tests
+        working-directory: backend
+        env:
+          UV_PYTHON: "3.11"
+          SPIEGEL_STRICT_CONFIG: "true"
+          LLM_API_KEY: test-key
+          NEO4J_PASSWORD: test-password
+          SECRET_KEY: test-secret-key-for-ci-only
+        run: |
+          uv sync
+          uv run python -m pytest tests/ -q
+
+  installers:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with: *source
+      - uses: actions/download-artifact@v4
+        with: { name: frontend-dist, path: frontend/dist }
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # Python, Java and Neo4j: desktop/make.py pins them and checks their SHA-256, cached or not.
+      - uses: actions/cache@v4
+        with:
+          path: desktop/build/dl
+          key: dl-${{ runner.os }}-${{ hashFiles('desktop/make.py') }}
+      - name: the updater replaces an app with the real macOS tools
+        if: runner.os == 'macOS'
+        run: node --test desktop/test/mac-update.test.js
+      # --check starts the built server: Neo4j up and /health answered.
+      - name: build the installer
+        shell: bash
+        run: python desktop/make.py --skip-ui --check --installer --version "$VERSION"
+      - name: the Windows update feed is complete
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cd desktop/dist
+          for f in latest.yml "spiegel-$VERSION-win-x64.exe" "spiegel-$VERSION-win-x64.exe.blockmap"; do
+            [ -f "$f" ] || { echo "::error::$f is missing"; exit 1; }
+          done
+          grep -q "^version: $VERSION" latest.yml || { echo "::error::latest.yml is not version $VERSION"; exit 1; }
+          # Without it the installed app cannot look for updates.
+          grep -q "repo: ${RELEASES_REPO#*/}" win-unpacked/resources/app-update.yml || { echo "::error::app-update.yml does not point here"; exit 1; }
+      - name: the Mac app is signed whole and its update feed is complete
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --deep --strict desktop/dist/mac-arm64/Spiegel.app
+          grep -q "^version: $VERSION$" desktop/dist/latest-mac.yml || { echo "::error::latest-mac.yml is not version $VERSION"; exit 1; }
+          node -e 'const { parseFeed } = require("./desktop/src/mac-update.js"); const f = parseFeed(require("fs").readFileSync("desktop/dist/latest-mac.yml", "utf8")); process.exit(f.name === process.argv[1] ? 0 : 1)' "spiegel-$VERSION-mac-arm64.zip"
+      # The installers are compressed already: stored as they are.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ runner.os }}
+          path: |
+            desktop/dist/latest*.yml
+            desktop/dist/*.exe
+            desktop/dist/*.exe.blockmap
+            desktop/dist/*.dmg
+            desktop/dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [check, python, installers]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: out
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      # The licence (AGPL-3.0) asks for the source with the app. .gitattributes leaves out what is not needed to build it;
+      # the history is not published.
+      - name: the source of this version
+        run: git -C src archive --format=zip --prefix="spiegel-$VERSION/" -o "$PWD/out/spiegel-$VERSION-source.zip" HEAD
+      # Draft first: installed apps only see a release once every file is uploaded.
+      - name: publish
+        run: |
+          tag="v$VERSION"
+          releases=$(gh api --paginate "repos/$RELEASES_REPO/releases?per_page=100" --jq '.[] | [.id, .draft, .tag_name] | @tsv')
+          # Never publish behind a newer release (a re-run of an old run): it would become "latest".
+          newest=$(awk -F'\t' '$2 == "false" && $3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $3 }' <<<"$releases" | sort -V | tail -n 1)
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then
+            echo "::error::$newest is already published and is newer than $tag: nothing published"; exit 1
+          fi
+          # A re-run of this version: drop what the earlier attempt left.
+          while IFS=$'\t' read -r id draft name; do
+            if [ "$name" = "$tag" ]; then gh api -X DELETE "repos/$RELEASES_REPO/releases/$id" </dev/null; fi
+          done <<<"$releases"
+          gh api -X DELETE "repos/$RELEASES_REPO/git/refs/tags/$tag" >/dev/null 2>&1 || true
+          gh release create "$tag" out/* --repo "$RELEASES_REPO" --draft --title "Spiegel $VERSION" \
+            --notes "Windows: the .exe. Mac with an Apple chip (macOS 14 or newer): the .dmg. Source code (AGPL-3.0): spiegel-$VERSION-source.zip."
+          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest
+      # Keep only 2 releases: the one just published and the highest other version.
+      - name: prune old releases
+        run: |
+          tag="v$VERSION"
+          found=""
+          for attempt in 1 2 3 4 5 6; do
+            releases=$(gh api --paginate "repos/$RELEASES_REPO/releases?per_page=100" --jq '.[] | [.id, .draft, .tag_name] | @tsv')
+            found=$(awk -F'\t' -v t="$tag" '$2 == "false" && $3 == t { print "yes" }' <<<"$releases")
+            if [ -n "$found" ]; then break; fi
+            sleep 5
+          done
+          if [ -z "$found" ]; then echo "::error::$tag is not in the release list: nothing deleted"; exit 1; fi
+          prev=$(awk -F'\t' -v t="$tag" '$2 == "false" && $3 != t && $3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $3 }' <<<"$releases" | sort -V | tail -n 1)
+          echo "keeping $tag ${prev:-(no older release)}"
+          while IFS=$'\t' read -r id draft name; do
+            if [ -z "$id" ]; then continue; fi
+            if [ "$draft" = "false" ] && { [ "$name" = "$tag" ] || [ "$name" = "$prev" ]; }; then continue; fi
+            echo "deleting release $name (id $id, draft=$draft)"
+            gh api -X DELETE "repos/$RELEASES_REPO/releases/$id" </dev/null
+            if [ "$name" != "$tag" ] && [ "$name" != "$prev" ]; then
+              gh api -X DELETE "repos/$RELEASES_REPO/git/refs/tags/$name" </dev/null >/dev/null 2>&1 || true
+            fi
+          done <<<"$releases"
